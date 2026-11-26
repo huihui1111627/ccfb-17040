@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Disk Leak Forensics</title>
+<style>
+  :root {
+    --bg:#0b0e14; --panel:#141925; --panel2:#1b2231; --line:#263043;
+    --fg:#e6edf7; --mut:#8b9bb4; --acc:#5aa9ff; --ok:#3fb950;
+    --warn:#d29922; --crit:#f85149; --info:#58a6ff; --mono:ui-monospace,SFMono-Regular,Menlo,monospace;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+  header{padding:16px 24px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:20px;flex-wrap:wrap;background:linear-gradient(180deg,#111624,#0b0e14)}
+  h1{font-size:17px;margin:0;font-weight:600;letter-spacing:.2px}
+  h1 span{color:var(--acc)}
+  .sub{color:var(--mut);font-size:12px}
+  .spacer{flex:1}
+  button{background:var(--panel2);color:var(--fg);border:1px solid var(--line);padding:7px 13px;border-radius:7px;cursor:pointer;font-size:13px;font-weight:500}
+  button:hover{border-color:var(--acc);color:#fff}
+  button.primary{background:var(--acc);border-color:var(--acc);color:#06101f;font-weight:600}
+  button.primary:hover{background:#79bbff}
+  button:disabled{opacity:.45;cursor:default}
+  main{padding:20px 24px;max-width:1500px;margin:0 auto}
+  .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:20px}
+  .kpi{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
+  .kpi .v{font-size:23px;font-weight:650;font-variant-numeric:tabular-nums}
+  .kpi .l{color:var(--mut);font-size:11px;text-transform:uppercase;letter-spacing:.6px;margin-top:3px}
+  .grid{display:grid;grid-template-columns:340px 1fr;gap:18px;align-items:start}
+  @media(max-width:960px){.grid{grid-template-columns:1fr}}
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:11px;overflow:hidden}
+  .panel h2{margin:0;padding:11px 15px;font-size:12px;text-transform:uppercase;letter-spacing:.7px;color:var(--mut);border-bottom:1px solid var(--line);background:var(--panel2);font-weight:600}
+  .mach{display:flex;align-items:center;gap:9px;padding:9px 14px;border-bottom:1px solid #1c2333;cursor:pointer}
+  .mach:hover{background:var(--panel2)}
+  .mach.sel{background:#16263f;border-left:2px solid var(--acc)}
+  .mach .name{font-weight:600;font-size:13px}
+  .mach .role{color:var(--mut);font-size:11px}
+  .bar{height:5px;border-radius:3px;background:#232c3d;margin-top:6px;overflow:hidden;display:flex}
+  .bar i{display:block;height:100%}
+  .bar .vis{background:var(--acc)}
+  .bar .del{background:var(--crit)}
+  .badge{font-size:10.5px;padding:2px 7px;border-radius:20px;font-weight:600;letter-spacing:.2px}
+  .b-crit{background:rgba(248,81,73,.16);color:var(--crit)}
+  .b-warn{background:rgba(210,153,34,.16);color:var(--warn)}
+  .b-ok{background:rgba(63,185,80,.16);color:var(--ok)}
+  .b-info{background:rgba(88,166,255,.16);color:var(--info)}
+  .content{display:flex;flex-direction:column;gap:18px}
+  table{width:100%;border-collapse:collapse;font-size:12.5px}
+  th{text-align:left;color:var(--mut);font-weight:500;font-size:10.5px;text-transform:uppercase;letter-spacing:.5px;padding:7px 14px;border-bottom:1px solid var(--line)}
+  td{padding:7px 14px;border-bottom:1px solid #1a2130;font-variant-numeric:tabular-nums}
+  tr:last-child td{border-bottom:none}
+  tr.clickable:hover{background:var(--panel2);cursor:pointer}
+  .mono{font-family:var(--mono);font-size:12px}
+  .mut{color:var(--mut)}
+  .num{text-align:right}
+  .gapbar{display:flex;height:26px;border-radius:6px;overflow:hidden;border:1px solid var(--line);margin:4px 0 12px}
+  .gapbar div{display:flex;align-items:center;justify-content:center;font-size:10.5px;font-weight:600;min-width:0;white-space:nowrap;overflow:hidden}
+  .g-vis{background:linear-gradient(180deg,#3d7fd1,#2f66ab);color:#dbeafe}
+  .g-del{background:linear-gradient(180deg,#d23d3d,#a32525);color:#ffe1e1}
+  .g-hole{background:repeating-linear-gradient(45deg,#4a3b13,#4a3b13 6px,#3a2e0f 6px,#3a2e0f 12px);color:#f5d67a}
+  .g-other{background:#39435a;color:#c5d0e3}
+  .chips{display:flex;gap:6px;flex-wrap:wrap;margin:2px 0 10px}
+  .chip{font-size:11px;color:var(--mut);border:1px solid var(--line);border-radius:20px;padding:2px 9px}
+  .empty{color:var(--mut);padding:18px;text-align:center;font-size:13px}
+  .finding{border-left:3px solid var(--line);padding:9px 14px;border-bottom:1px solid #1a2130}
+  .finding.crit{border-left-color:var(--crit)}
+  .finding.warn{border-left-color:var(--warn)}
+  .finding.info{border-left-color:var(--info)}
+  .finding .t{font-weight:600;font-size:13px;margin-bottom:2px}
+  .finding .d{color:var(--mut);font-size:12px}
+  .ev{margin-top:7px;display:grid;grid-template-columns:auto 1fr;gap:2px 12px;font-size:11.5px}
+  .ev .k{color:var(--mut)}
+  .ev .v{font-family:var(--mono)}
+  details{margin-top:6px}
+  summary{cursor:pointer;color:var(--acc);font-size:11.5px;outline:none}
+  .act{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid #1a2130}
+  .act .grow{flex:1;min-width:0}
+  .act .title{font-size:13px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .act .why{color:var(--mut);font-size:11.5px;margin-top:2px}
+  .pill{font-size:10px;padding:2px 8px;border-radius:5px;font-weight:700;text-transform:uppercase;letter-spacing:.4px}
+  .p-safe{background:rgba(63,185,80,.16);color:var(--ok)}
+  .p-risky{background:rgba(210,153,34,.18);color:var(--warn)}
+  .p-unsafe{background:rgba(248,81,73,.16);color:var(--crit)}
+  .p-no-op{background:#2a3345;color:var(--mut)}
+  .toast{position:fixed;bottom:20px;right:20px;background:var(--panel2);border:1px solid var(--acc);border-radius:9px;padding:12px 16px;font-size:13px;box-shadow:0 8px 30px rgba(0,0,0,.5);max-width:420px;opacity:0;transform:translateY(8px);transition:.25s}
+  .toast.show{opacity:1;transform:none}
+  .spark{display:flex;align-items:flex-end;gap:2px;height:34px;margin-top:6px}
+  .spark i{flex:1;background:var(--acc);border-radius:1px;min-height:2px;opacity:.75}
+  .eta{font-size:11px;color:var(--warn)}
+  .flex{display:flex;align-items:center;gap:8px}
+  .tabs{display:flex;gap:2px;padding:0 10px;border-bottom:1px solid var(--line);background:var(--panel2)}
+  .tab{padding:9px 14px;font-size:12.5px;color:var(--mut);cursor:pointer;border-bottom:2px solid transparent}
+  .tab.on{color:var(--fg);border-bottom-color:var(--acc)}
+  .tabbody{display:none}
+  .tabbody.on{display:block}
+</style>
+</head>
+<body>
+<header>
+  <h1>Disk <span>Leak Forensics</span></h1>
+  <div class="sub" id="sub">loading…</div>
+  <div class="spacer"></div>
+  <button id="stepBtn">Advance 30s</button>
+  <button id="execSafe" class="primary">Execute safe fixes</button>
+</header>
+<main>
+  <div class="kpis" id="kpis"></div>
+  <div class="grid">
+    <div class="panel">
+      <h2>Machines</h2>
+      <div id="machines"></div>
+    </div>
+    <div class="content" id="detail"><div class="panel"><div class="empty">Select a machine</div></div></div>
+  </div>
+</main>
+<div class="toast" id="toast"></div>
+<script>
+let STATE=null, SEL=null, DETAIL=null;
+
+const fmt = n => {
+  if (n===null||n===undefined) return "–";
+  const neg = n<0; if(neg) n=-n;
+  const u=["B","KiB","MiB","GiB","TiB"]; let i=0;
+  while(n>=1024 && i<u.length-1){n/=1024;i++;}
+  return (neg?"-":"")+ (i===0? n.toFixed(0): n.toFixed(1)) + u[i];
+};
+const pct = (a,b) => b>0? (100*a/b):0;
+const dur = s => {
+  if(s===null||s===undefined||s<0) return "stable";
+  if(s<90) return Math.round(s)+"s";
+  if(s<5400) return Math.round(s/60)+"m";
+  if(s<172800) return (s/3600).toFixed(1)+"h";
+  return (s/86400).toFixed(1)+"d";
+};
+const esc = s => String(s==null?"":s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const sevBadge = s => s==="critical"?'<span class="badge b-crit">critical</span>':s==="warning"?'<span class="badge b-warn">warning</span>':s==="info"?'<span class="badge b-info">info</span>':'<span class="badge b-ok">ok</span>';
+
+async function load(){
+  const r = await fetch('/api/state'); STATE = await r.json();
+  document.getElementById('sub').textContent =
+    STATE.title + " · " + STATE.machines.length + " hosts · " +
+    STATE.findings.length + " findings · deleted-but-open " + fmt(STATE.deleted_total);
+  renderKpis(); renderMachines();
+  if(!SEL && STATE.machines.length) select(STATE.machines[0].id);
+  else if(SEL) select(SEL, true);
+}
+
+function renderKpis(){
+  const m = STATE.machines;
+  const cap = m.reduce((a,x)=>a+x.capacity,0);
+  const used = m.reduce((a,x)=>a+x.used,0);
+  const del = m.reduce((a,x)=>a+x.deleted,0);
+  const vis = m.reduce((a,x)=>a+x.visible,0);
+  const crit = STATE.findings.filter(f=>f.severity==="critical").length;
+  const soon = (STATE.forecasts||[]).filter(f=>f.eta_sec>0 && f.eta_sec<86400).length;
+  document.getElementById('kpis').innerHTML = [
+    ["Cluster used", fmt(used), pct(used,cap).toFixed(0)+"% of "+fmt(cap)],
+    ["Visible in dirs", fmt(vis), "what ls/du can see"],
+    ["Deleted-but-open", fmt(del), "held by live fds"],
+    ["Findings", STATE.findings.length, crit+" critical"],
+    ["Filling <24h", soon, "projected ENOSPC"],
+    ["Grade", STATE.grade ? (Math.round(100*STATE.grade.recall)+"% recall / "+Math.round(100*STATE.grade.precision)+"% precision") : "–", "vs planted truth"],
+  ].map(([l,v,s])=>'<div class="kpi"><div class="v">'+esc(v)+'</div><div class="l">'+esc(l)+'</div><div class="sub">'+esc(s)+'</div></div>').join('');
+}
+
+function renderMachines(){
+  document.getElementById('machines').innerHTML = STATE.machines.map(x=>{
+    const bad = x.finding_n>0;
+    const eta = x.eta_sec!==undefined && x.eta_sec>0 && x.eta_sec<86400 ? '<span class="eta"> fills in '+dur(x.eta_sec)+'</span>' : '';
+    return '<div class="mach '+(x.id===SEL?'sel':'')+'" data-id="'+esc(x.id)+'">'+
+      '<div style="flex:1;min-width:0">'+
+        '<div class="flex"><span class="name">'+esc(x.id)+'</span>'+
+        (bad?'<span class="badge b-crit">'+x.finding_n+'</span>':'<span class="badge b-ok">clean</span>')+
+        '<span class="role">'+esc(x.role||'')+'</span></div>'+
+        '<div class="bar"><i class="vis" style="width:'+pct(x.visible,x.capacity)+'%"></i><i class="del" style="width:'+pct(x.deleted,x.capacity)+'%"></i></div>'+
+        '<div class="sub">'+fmt(x.used)+' / '+fmt(x.capacity)+' · '+fmt(x.deleted)+' unreachable'+eta+'</div>'+
+      '</div></div>';
+  }).join('');
+  document.querySelectorAll('.mach').forEach(el=>el.onclick=()=>select(el.dataset.id));
+}
+
+async function select(id, keepTab){
+  SEL=id; renderMachines();
+  const r = await fetch('/api/machine/'+encodeURIComponent(id)); DETAIL = await r.json();
+  renderDetail(keepTab);
+}
+
+function renderDetail(keepTab){
+  const d = DETAIL; if(!d) return;
+  const tab = keepTab && window._tab ? window._tab : 'overview';
+  const used=d.used;
+  const vis=d.visible, del=d.unreachable, hole=(d.files||[]).reduce((a,f)=>a+f.hole,0);
+  const other=Math.max(0, used-vis-del);
+  const seg = (c,cls,label)=> c>0 ? '<div class="'+cls+'" style="width:'+pct(c,used)+'%" title="'+esc(label)+': '+fmt(c)+'">'+(pct(c,used)>6?esc(label):'')+'</div>' : '';
+  const gapHtml = '<div class="gapbar">'+
+    seg(vis,'g-vis','visible')+seg(del,'g-del','deleted-open')+seg(hole,'g-hole','holes')+seg(other,'g-other','other')+
+    '</div>'+
+    '<div class="chips"><span class="chip">visible '+fmt(vis)+'</span>'+
+    '<span class="chip">deleted-but-open '+fmt(del)+'</span>'+
+    '<span class="chip">sparse holes '+fmt(hole)+'</span>'+
+    '<span class="chip">gap (used − visible) '+fmt(d.delta)+'</span></div>';
+
+  const findingsHtml = (d.findings||[]).length ? d.findings.map(f=>{
+    const ev=(f.evidence||[]).map(e=>'<span class="k">'+esc(e.label)+'</span><span class="v">'+esc(e.value)+'</span>').join('');
+    return '<div class="finding '+(f.severity==='critical'?'crit':f.severity==='warning'?'warn':'info')+'">'+
+      '<div class="t">'+sevBadge(f.severity)+' '+esc(f.title)+'</div>'+
+      '<div class="d">'+esc(f.detail)+'</div>'+
+      '<details><summary>evidence ('+(f.evidence||[]).length+')</summary><div class="ev">'+ev+'</div></details>'+
+      '</div>';
+  }).join('') : '<div class="empty">No problems detected on this host.</div>';
+
+  const actsHtml=(d.actions||[]).length ? d.actions.map(a=>{
+    const p=a.predicted>0?'predicted '+fmt(a.predicted):'no immediate reclaim';
+    return '<div class="act"><div class="grow">'+
+      '<div class="title">'+esc(a.kind)+' → '+esc(a.target)+'</div>'+
+      '<div class="why">'+esc(a.reason)+' · '+esc(p)+' · '+esc(a.recurrence||'')+'</div>'+
+      '</div><span class="pill p-'+esc(a.safety)+'">'+esc(a.safety)+'</span>'+
+      '<button data-act="'+esc(a.id)+'">run</button></div>';
+  }).join('') : '<div class="empty">No remediation needed.</div>';
+
+  const filesHtml = (d.files||[]).slice(0,25).map(f=>'<tr><td class="mono">'+esc(f.path)+'</td>'+
+    '<td class="num">'+fmt(f.size)+'</td><td class="num">'+fmt(f.alloc)+'</td>'+
+    '<td class="num">'+(f.hole>0?'<span style="color:var(--warn)">'+fmt(f.hole)+'</span>':'–')+'</td>'+
+    '<td>'+(f.open?'<span class="badge b-info">open</span>':'')+'</td></tr>').join('');
+
+  const delHtml = (d.deleted||[]).length ? d.deleted.map(x=>'<tr><td class="mono">'+esc(x.name)+'</td>'+
+    '<td class="mono">'+x.inode+'</td><td class="mono">'+esc((x.procs||[]).join(", "))+'</td>'+
+    '<td class="num">'+fmt(x.alloc)+'</td><td class="num">'+fmt(x.size)+'</td>'+
+    '<td class="num" style="color:var(--crit)">'+fmt(x.growth)+'/s</td></tr>').join('')
+    : '<tr><td colspan="6" class="empty">No deleted-but-open files. Space is fully accounted for.</td></tr>';
+
+  const procsHtml=(d.procs||[]).map(p=>'<tr><td class="mono">'+p.pid+'</td><td>'+esc(p.name)+'</td>'+
+    '<td class="num">'+p.fds+'</td><td class="num">'+fmt(p.held)+'</td>'+
+    '<td class="num">'+(p.deleted>0?'<span style="color:var(--crit)">'+fmt(p.deleted)+'</span>':'–')+'</td>'+
+    '<td class="mono mut">'+esc((p.paths||[]).join("  "))+'</td></tr>').join('');
+
+  const fc=d.forecast||{};
+  const contrib=(fc.top_contributors||[]).map(c=>'<tr><td class="mono">'+esc(c.process)+' ('+c.pid+')</td>'+
+    '<td class="mono">'+esc(c.path)+'</td><td class="num" style="color:'+(c.deleted?'var(--crit)':'var(--fg)')+'">'+fmt(c.growth_bps)+'/s</td>'+
+    '<td>'+(c.deleted?'<span class="badge b-crit">deleted</span>':'')+'</td></tr>').join('');
+
+  document.getElementById('detail').innerHTML = `
+  <div class="panel">
+    <h2>${esc(d.machine)} · ${esc(d.hostname)} · ${fmt(d.used)} used, ${fmt(d.free)} free</h2>
+    <div class="tabs">
+      <div class="tab ${tab==='overview'?'on':''}" onclick="setTab('overview')">Overview</div>
+      <div class="tab ${tab==='deleted'?'on':''}" onclick="setTab('deleted')">Deleted-but-open</div>
+      <div class="tab ${tab==='procs'?'on':''}" onclick="setTab('procs')">Processes</div>
+      <div class="tab ${tab==='files'?'on':''}" onclick="setTab('files')">Files</div>
+      <div class="tab ${tab==='forecast'?'on':''}" onclick="setTab('forecast')">Forecast</div>
+    </div>
+    <div class="tabbody ${tab==='overview'?'on':''}">
+      <div style="padding:14px">${gapHtml}</div>
+      <h2>Findings</h2>${findingsHtml}
+      <h2>Remediation</h2>${actsHtml}
+    </div>
+    <div class="tabbody ${tab==='deleted'?'on':''}">
+      <table><thead><tr><th>original path</th><th>inode</th><th>holders</th><th class="num">allocated</th><th class="num">apparent</th><th class="num">growth</th></tr></thead>
+      <tbody>${delHtml}</tbody></table>
+    </div>
+    <div class="tabbody ${tab==='procs'?'on':''}">
+      <table><thead><tr><th>pid</th><th>process</th><th class="num">fds</th><th class="num">held</th><th class="num">deleted</th><th>paths</th></tr></thead>
+      <tbody>${procsHtml}</tbody></table>
+    </div>
+    <div class="tabbody ${tab==='files'?'on':''}">
+      <table><thead><tr><th>path</th><th class="num">apparent</th><th class="num">allocated</th><th class="num">hole</th><th></th></tr></thead>
+      <tbody>${filesHtml}</tbody></table>
+    </div>
+    <div class="tabbody ${tab==='forecast'?'on':''}">
+      <div style="padding:14px">
+        <div class="kpi" style="margin-bottom:12px"><div class="v">${fc.eta_sec>0 && fc.eta_sec<86400 ? '⚠ fills in '+dur(fc.eta_sec) : fc.eta_sec>0 ? 'projected fill in '+dur(fc.eta_sec):'stable'}</div>
+        <div class="l">projection</div><div class="sub">growth ${fmt(fc.growth_bps)}/s · ${fmt(fc.free)} free · confidence ${Math.round(100*(fc.confidence||0))}%</div></div>
+        <table><thead><tr><th>process</th><th>path</th><th class="num">growth</th><th></th></tr></thead><tbody>${contrib||'<tr><td colspan=4 class="empty">No growth observed.</td></tr>'}</tbody></table>
+      </div>
+    </div>
+  </div>`;
+  window._tab = tab;
+  document.querySelectorAll('[data-act]').forEach(b=>b.onclick=()=>execOne(b.dataset.act));
+}
+
+function setTab(t){ window._tab=t; renderDetail(true); }
+
+async function execOne(id){ await execute([id]); }
+async function execute(ids){
+  const btn=document.getElementById('execSafe');
+  const r = await fetch('/api/execute',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ids})});
+  const j = await r.json();
+  const freed = (j.results||[]).reduce((a,x)=>a+(x.actual_bytes||0),0);
+  const ran = (j.results||[]).filter(x=>x.ran).length;
+  toast('Executed '+ran+' action(s), freed '+fmt(freed)+'. Dashboard refreshed.');
+  await load();
+}
+document.getElementById('execSafe').onclick=()=>{
+  const ids=(DETAIL&&DETAIL.actions||[]).filter(a=>a.safety==='safe').map(a=>a.id);
+  if(!ids.length){ toast('No safe actions on this host.'); return; }
+  execute(ids);
+};
+document.getElementById('stepBtn').onclick=async()=>{
+  await fetch('/api/step?ticks=15',{method:'POST'});
+  await load(); toast('Simulation advanced; findings recomputed.');
+};
+function toast(msg){
+  const t=document.getElementById('toast'); t.textContent=msg; t.classList.add('show');
+  clearTimeout(window._tt); window._tt=setTimeout(()=>t.classList.remove('show'),3500);
+}
+load();
+setInterval(()=>{ /* live refresh placeholder */ }, 30000);
+</script>
+</body>
+</html>
