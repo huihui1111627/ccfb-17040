@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>disklab · 已删除未释放空间排查台</title>
+<style>
+:root {
+  --bg: #0d1117; --panel: #161b22; --panel2: #1c2230; --line: #2b3242;
+  --text: #e6edf3; --muted: #8b97a7; --accent: #4493f8;
+  --crit: #f85149; --high: #ff9800; --med: #d9c23a; --info: #58a6ff; --ok: #3fb950;
+}
+* { box-sizing: border-box; }
+body { margin:0; background:var(--bg); color:var(--text);
+  font: 14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif; }
+header { padding:16px 24px; border-bottom:1px solid var(--line); display:flex; align-items:center; gap:16px; flex-wrap:wrap; }
+header h1 { font-size:18px; margin:0; }
+header .sub { color:var(--muted); font-size:12px; }
+.kpis { display:flex; gap:24px; margin-left:auto; flex-wrap:wrap; }
+.kpi b { font-size:18px; display:block; }
+.kpi span { color:var(--muted); font-size:11px; }
+.layout { display:grid; grid-template-columns: 320px 1fr; min-height:calc(100vh - 64px); }
+.sidebar { border-right:1px solid var(--line); overflow-y:auto; }
+.host-item { padding:12px 18px; border-bottom:1px solid var(--line); cursor:pointer; }
+.host-item:hover { background:var(--panel); }
+.host-item.active { background:var(--panel2); border-left:3px solid var(--accent); padding-left:15px; }
+.host-item .hname { font-weight:600; }
+.host-item .hmeta { color:var(--muted); font-size:12px; margin-top:2px; }
+.dot { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:6px; }
+.dot.crit{background:var(--crit)} .dot.high{background:var(--high)} .dot.med{background:var(--med)} .dot.ok{background:var(--ok)}
+main { padding:24px; overflow-y:auto; }
+.grid2 { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+.grid3 { display:grid; grid-template-columns:repeat(3,1fr); gap:16px; }
+.card { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:16px; margin-bottom:16px; }
+.card h2 { font-size:14px; margin:0 0 12px; color:var(--muted); text-transform:uppercase; letter-spacing:.05em; }
+.bar { height:22px; border-radius:5px; overflow:hidden; display:flex; background:#0a0e14; border:1px solid var(--line); }
+.seg { height:100%; }
+.seg.used{background:#30507e} .seg.orphan{background:var(--crit)} .seg.container{background:var(--info)} .seg.free{background:#13241a}
+.legend { display:flex; gap:16px; margin-top:8px; font-size:12px; color:var(--muted); flex-wrap:wrap; }
+.legend i { width:10px; height:10px; border-radius:2px; display:inline-block; margin-right:5px; }
+table { width:100%; border-collapse:collapse; font-size:13px; }
+th,td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+th { color:var(--muted); font-weight:600; font-size:11px; text-transform:uppercase; }
+tr:hover td { background:var(--panel2); }
+.badge { padding:2px 8px; border-radius:20px; font-size:11px; font-weight:600; white-space:nowrap; }
+.badge.critical{background:rgba(248,81,73,.15);color:var(--crit)}
+.badge.high{background:rgba(255,152,0,.15);color:var(--high)}
+.badge.medium{background:rgba(217,194,58,.15);color:var(--med)}
+.badge.info{background:rgba(88,166,255,.15);color:var(--info)}
+.badge.safe{background:rgba(63,185,80,.15);color:var(--ok)}
+.badge.loss{background:rgba(255,152,0,.15);color:var(--high)}
+.badge.unsafe{background:rgba(248,81,73,.15);color:var(--crit)}
+.mono { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; }
+.muted { color:var(--muted); }
+.evidence { background:#0a0e14; border:1px solid var(--line); border-radius:6px; padding:8px 10px; margin-top:6px; font-size:12px; }
+.evidence .ek { color:var(--accent); font-weight:600; }
+details summary { cursor:pointer; color:var(--accent); font-size:12px; }
+.ns { color:var(--info); }
+.match-yes{color:var(--ok);font-weight:600} .match-no{color:var(--crit);font-weight:600}
+.score-pill { font-family:ui-monospace,monospace; }
+.spark { width:100%; height:60px; }
+.alert-banner { background:rgba(248,81,73,.12); border:1px solid var(--crit); color:#ffb3ae;
+  padding:10px 14px; border-radius:8px; margin-bottom:16px; font-size:13px; }
+.ok-banner { background:rgba(63,185,80,.1); border:1px solid var(--ok); color:#9be8a6;
+  padding:10px 14px; border-radius:8px; margin-bottom:16px; font-size:13px; }
+.right{text-align:right} .grow{color:var(--high)}
+</style>
+</head>
+<body>
+<header>
+  <h1>disklab 排查台</h1>
+  <span class="sub">已删除未释放 · 稀疏空洞 · 容器不可见 · 轮转冲突</span>
+  <div class="kpis" id="kpis"></div>
+</header>
+<div class="layout">
+  <nav class="sidebar" id="sidebar"></nav>
+  <main id="main"><p class="muted">加载中…</p></main>
+</div>
+
+<script>
+const fmtBytes = (b) => {
+  if (b === undefined || b === null) return '-';
+  const u = ['B','KiB','MiB','GiB','TiB']; let i = 0, n = Math.abs(b);
+  while (n >= 1024 && i < u.length-1) { n /= 1024; i++; }
+  return (b < 0 ? '-' : '') + n.toFixed(n >= 100 || i === 0 ? 0 : 1) + ' ' + u[i];
+};
+const fmtRate = (bps) => bps > 0 ? fmtBytes(bps) + '/s' : '0';
+const pct = (a,b) => b > 0 ? (100*a/b) : 0;
+let HOSTS = [], current = null;
+
+async function load() {
+  const r = await fetch('/api/hosts');
+  HOSTS = await r.json();
+  renderSidebar(); renderKPIs();
+  if (HOSTS.length) select(HOSTS[0].name);
+}
+
+function severityCount(h, sev) { return h.issues.filter(i => i.severity === sev).length; }
+function worst(h) {
+  if (severityCount(h,'critical')) return ['crit','critical'];
+  if (severityCount(h,'high')) return ['high','high'];
+  if (severityCount(h,'medium')) return ['med','medium'];
+  return ['ok','healthy'];
+}
+
+function renderSidebar() {
+  document.getElementById('sidebar').innerHTML = HOSTS.map(h => {
+    const [cls] = worst(h);
+    const usedPct = pct(h.used, h.capacity).toFixed(1);
+    return `<div class="host-item ${current===h.name?'active':''}" onclick="select('${h.name}')">
+      <div class="hname"><span class="dot ${cls}"></span>${h.name}</div>
+      <div class="hmeta">磁盘 ${usedPct}% · 差值 ${fmtBytes(h.gap.total_gap)} · 问题 ${h.issues.length}${h.forecast.alert?' · ⚠ 即将写满':''}</div>
+    </div>`;
+  }).join('');
+}
+
+function renderKPIs() {
+  let gap=0, orphan=0, container=0, freed=0, alerts=0, enospc=0;
+  HOSTS.forEach(h => {
+    gap += h.gap.total_gap;
+    orphan += h.gap.by_category.deleted_open_orphan || 0;
+    container += h.gap.by_category.container_namespace || 0;
+    alerts += h.forecast.alert ? 1 : 0;
+    enospc += h.enospc_ticks ? 1 : 0;
+    h.reclaim_results.forEach(r => { if (r.actual_free_bytes > 0) freed += r.actual_free_bytes; });
+  });
+  const k = (v,l) => `<div class="kpi"><b>${v}</b><span>${l}</span></div>`;
+  document.getElementById('kpis').innerHTML =
+    k(fmtBytes(gap),'全网空间差值') + k(fmtBytes(orphan),'孤儿占用') +
+    k(fmtBytes(container),'容器不可见') + k(fmtBytes(freed),'已回收') +
+    k(alerts,'写满告警主机') + k(enospc,'ENOSPC 主机');
+}
+
+async function select(name) {
+  current = name; renderSidebar();
+  const r = await fetch('/api/hosts/' + name);
+  const h = await r.json();
+  document.getElementById('main').innerHTML = renderHost(h);
+  drawSpark(h);
+}
+
+function renderHost(h) {
+  return `
+  ${h.forecast.alert
+    ? `<div class="alert-banner">⚠ 预测在 <b>${h.forecast.fill_at ? new Date(h.forecast.fill_at).toLocaleString() : '—'}</b> 写满（约 ${h.forecast.eta || h.forecast.seconds_to_fill?.toFixed(0)}s 后），当前增速 ${fmtRate(h.forecast.recent_growth_bps)}</div>`
+    : `<div class="ok-banner">✓ 预测写满时间 ${h.forecast.fill_at ? new Date(h.forecast.fill_at).toLocaleString() : '不会写满'}（增速 ${fmtRate(h.forecast.recent_growth_bps)}，置信度 ${h.forecast.confidence.toFixed(2)}）</div>`}
+
+  <div class="card">
+    <h2>空间差值构成：设备占用 vs 宿主目录 du（${h.name}）</h2>
+    ${gapBar(h)}
+    <div class="legend">
+      <span><i style="background:#30507e"></i>目录可见 ${fmtBytes(h.gap.host_dir_view)}</span>
+      <span><i style="background:var(--crit)"></i>已删除仍开句柄 ${fmtBytes(h.gap.by_category.deleted_open_orphan||0)}</span>
+      <span><i style="background:var(--info)"></i>容器命名空间 ${fmtBytes(h.gap.by_category.container_namespace||0)}</span>
+      <span><i style="background:#13241a"></i>可用 ${fmtBytes(h.capacity-h.used)}</span>
+    </div>
+    <p class="muted" style="margin-bottom:0">差值 ${fmtBytes(h.gap.total_gap)}，
+      完全归因：<b class="${h.gap.gap_fully_accounted?'match-yes':'match-no'}">${h.gap.gap_fully_accounted?'是':'否'}</b></p>
+    <canvas class="spark" id="spark"></canvas>
+  </div>
+
+  <div class="grid2">
+    <div class="card"><h2>差值明细（谁占的）</h2>${gapTable(h)}</div>
+    <div class="card"><h2>进程 → 已删除文件句柄 / 增长速度</h2>${orphanTable(h)}</div>
+  </div>
+
+  <div class="card">
+    <h2>轮转配置错误识别（带证据）</h2>
+    ${h.issues.length ? issuesTable(h) : '<p class="muted">未发现问题</p>'}
+  </div>
+
+  <div class="card">
+    <h2>不重启回收：建议 · 安全性 · 预测 vs 实际释放</h2>
+    ${reclaimTable(h)}
+  </div>
+
+  ${h.score ? validationCard(h) : ''}
+  `;
+}
+
+function gapBar(h) {
+  const c = h.capacity, parts = [
+    ['used', h.gap.host_dir_view],
+    ['orphan', h.gap.by_category.deleted_open_orphan||0],
+    ['container', h.gap.by_category.container_namespace||0],
+  ];
+  const segs = parts.map(([k,v]) =>
+    `<div class="seg ${k}" style="width:${pct(v,c)}%" title="${k} ${fmtBytes(v)}"></div>`).join('');
+  return `<div class="bar">${segs}<div class="seg free" style="flex:1"></div></div>`;
+}
+
+function gapTable(h) {
+  if (!h.gap.components.length) return '<p class="muted">无差值</p>';
+  return `<table><thead><tr><th>类别</th><th>命名空间</th><th>路径 / inode</th><th class="right">占用</th><th>持有进程</th></tr></thead><tbody>
+  ${h.gap.components.map(c => `<tr>
+    <td>${catLabel(c.category)}</td>
+    <td class="ns">${c.namespace}</td>
+    <td class="mono">${c.path} <span class="muted">#${c.ino}</span></td>
+    <td class="right mono">${fmtBytes(c.bytes)}</td>
+    <td>${(c.holder_pids||[]).map(p=>'pid '+p).join(', ')||'—'}</td></tr>`).join('')}
+  </tbody></table>`;
+}
+
+function catLabel(c) {
+  return {deleted_open_orphan:'<span class="badge critical">已删除仍开</span>',
+    container_namespace:'<span class="badge info">容器不可见</span>',
+    sparse_overhead:'<span class="badge medium">稀疏表观差</span>'}[c] || c;
+}
+
+function orphanTable(h) {
+  const rows = h.processes.filter(p => p.orphan_handles.length);
+  if (!rows.length) return '<p class="muted">没有进程持有已删除文件</p>';
+  return `<table><thead><tr><th>进程</th><th>日志路径</th><th>孤儿 inode</th><th class="right">占用</th><th class="right">增长</th></tr></thead><tbody>
+  ${rows.map(p => p.orphan_handles.map(o => `<tr>
+    <td>${p.name} <span class="muted">pid ${p.pid}</span><br><span class="ns">${p.namespace}</span></td>
+    <td class="mono">${p.log_path}</td>
+    <td class="mono">#${o.ino} (句柄 ${o.handle_id})</td>
+    <td class="right mono">${fmtBytes(o.allocated_bytes)}</td>
+    <td class="right mono grow">${fmtRate(o.growth_bps)}</td></tr>`).join('')).join('')}
+  </tbody></table>`;
+}
+
+function issuesTable(h) {
+  return h.issues.map(is => `
+  <div style="padding:10px 0;border-bottom:1px solid var(--line)">
+    <div><span class="badge ${is.severity}">${sevLabel(is.severity)}</span>
+      <b>${issueLabel(is.type)}</b>
+      <span class="muted">pid ${is.pid} · <span class="ns">${is.namespace}</span> · ${is.rotator||''}</span></div>
+    <div style="margin:4px 0">${is.title} — ${is.summary}</div>
+    <details><summary>证据 (${is.evidences.length})</summary>
+      ${is.evidences.map(ev => `<div class="evidence"><span class="ek">${ev.kind}</span>
+        <span class="mono">${ev.path}${ev.ino?' #'+ev.ino:''}${ev.tick?' tick='+ev.tick:''}</span><br>${ev.message}</div>`).join('')}
+    </details>
+  </div>`).join('');
+}
+
+function reclaimTable(h) {
+  const plans = h.reclaim_plans.filter(p => p.safety !== 'not_applicable');
+  if (!plans.length && !h.reclaim_results.length) return '<p class="muted">无可回收项</p>';
+  return `<table><thead><tr><th>动作</th><th>对象</th><th>安全性</th><th class="right">预测释放</th><th class="right">实际释放</th><th>核对</th><th>风险说明</th></tr></thead><tbody>
+  ${h.reclaim_results.map(r => `<tr>
+    <td class="mono">${actionLabel(r.plan.action)}</td>
+    <td class="mono">${r.plan.path} <span class="muted">#${r.plan.ino} pid${r.plan.pid}</span></td>
+    <td><span class="badge ${r.plan.safety==='safe'?'safe':'loss'}">${safetyLabel(r.plan.safety)}</span></td>
+    <td class="right mono">${fmtBytes(r.plan.predicted_free_bytes)}</td>
+    <td class="right mono">${fmtBytes(r.actual_free_bytes)}</td>
+    <td class="${r.prediction_matched?'match-yes':'match-no'}">${r.prediction_matched?'✓ 一致':'✗ 偏差 '+fmtBytes(r.actual_free_bytes-r.plan.predicted_free_bytes)}</td>
+    <td class="muted" style="max-width:320px">${r.plan.risk_note}${r.note?'<br><i>'+r.note+'</i>':''}</td></tr>`).join('')}
+  </tbody></table>`;
+}
+
+function validationCard(h) {
+  const s = h.score;
+  const rows = Object.entries(s.issue_scores).map(([fam,sc]) =>
+    `<tr><td class="mono">${fam}</td><td class="score-pill">P=${sc.precision?.toFixed(2)??(sc.TP!==undefined?'':'-')}</td>
+     <td class="score-pill">R=${sc.recall?.toFixed(2)??''}</td>
+     <td class="mono">TP${sc.true_positive} FP${sc.false_positive} FN${sc.false_negative}</td></tr>`).join('');
+  return `<div class="card"><h2>真值校验（埋点 vs 工具结论）</h2>
+    <p>空间差值完全归因：<b class="${s.gap_fully_accounted?'match-yes':'match-no'}">${s.gap_fully_accounted?'是':'否'}</b>；
+    回收总量预测 ${fmtBytes(s.total_predicted_free)} / 实际 ${fmtBytes(s.total_actual_free)}：
+    <b class="${s.reclaim_totals_match?'match-yes':'match-no'}">${s.reclaim_totals_match?'逐字节一致':'有偏差'}</b></p>
+    <table><thead><tr><th>故障族</th><th>精确率</th><th>召回率</th><th>计数</th></tr></thead><tbody>${rows}</tbody></table>
+    ${s.mismatches.length?`<details><summary>不一致项 (${s.mismatches.length})</summary>
+      ${s.mismatches.map(m=>`<div class="evidence">${m.kind} ${m.subject}: ${m.detail}</div>`).join('')}</details>`
+      :'<p class="match-yes">✓ 零误报零漏报，回收预测全部命中</p>'}
+  </div>`;
+}
+
+function drawSpark(h) {
+  const cv = document.getElementById('spark'); if (!cv) return;
+  const dpr = window.devicePixelRatio||1;
+  cv.width = cv.clientWidth*dpr; cv.height = 60*dpr;
+  const ctx = cv.getContext('2d'); ctx.scale(dpr,dpr);
+  const W = cv.clientWidth, H = 60, s = h.samples;
+  const max = h.capacity;
+  const line = (key,color) => {
+    ctx.beginPath(); ctx.strokeStyle=color; ctx.lineWidth=1.5;
+    s.forEach((pt,i) => { const x = i/(s.length-1)*W, y = H - pt[key]/max*H; i?ctx.lineTo(x,y):ctx.moveTo(x,y); });
+    ctx.stroke();
+  };
+  line('device_used','#4493f8'); line('host_dir_view','#3fb950'); line('orphan_bytes','#f85149');
+}
+
+const sevLabel = s => ({critical:'严重',high:'高',medium:'中',info:'提示'}[s]||s);
+const safetyLabel = s => ({safe:'安全',safe_with_data_loss:'安全但丢历史',unsafe:'不安全',not_applicable:'不适用'}[s]||s);
+const actionLabel = a => ({truncate_orphan:'截断孤儿文件',sighup_reopen:'SIGHUP 重开',punch_hole:'打洞回收'}[a]||a);
+const issueLabel = t => ({
+  deleted_no_reopen:'删除后未通知重开', copytruncate_hole:'复制清空导致空洞',
+  copytruncate_log_loss:'复制清空丢日志', self_vs_external_fight:'自轮转与外部轮转打架',
+  container_hidden:'容器文件宿主不可见'}[t]||t);
+
+load();
+</script>
+</body>
+</html>
